@@ -1,5 +1,7 @@
+import base64
 import hashlib
 import hmac
+import io
 import re
 import secrets
 import time
@@ -8,6 +10,7 @@ from urllib.parse import urlencode
 import requests
 import streamlit as st
 from groq import Groq
+from PIL import Image, ImageOps
 
 st.set_page_config(page_title="LinkedIn Caption Studio", page_icon="✍️")
 
@@ -20,6 +23,7 @@ try:
     CLIENT_SECRET = st.secrets["LINKEDIN_CLIENT_SECRET"]
     REDIRECT_URI = st.secrets["LINKEDIN_REDIRECT_URI"]
     MODEL = st.secrets.get("GROQ_MODEL", "openai/gpt-oss-120b")
+    VISION_MODEL = st.secrets.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 except (KeyError, FileNotFoundError):
     st.error("Secrets are missing. Add your keys in Streamlit under Settings > Secrets.")
     st.stop()
@@ -86,8 +90,34 @@ def escape_commentary(text: str) -> str:
     return re.sub(r"#(?!\w)", r"\\#", text)  # keep hashtags working
 
 
-def publish(text: str) -> requests.Response:
+def prepare_image(data: bytes) -> bytes:
+    """Fix rotation and shrink, so the request stays small."""
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    img.thumbnail((1600, 1600))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
+def upload_image(image: bytes) -> str:
     account = st.session_state.linkedin
+    auth = {"Authorization": f"Bearer {account['token']}"}
+    start = requests.post(
+        "https://api.linkedin.com/rest/images?action=initializeUpload",
+        headers={**auth, "Linkedin-Version": LINKEDIN_VERSION,
+                 "X-Restli-Protocol-Version": "2.0.0"},
+        json={"initializeUploadRequest": {"owner": account["urn"]}},
+        timeout=30,
+    )
+    start.raise_for_status()
+    value = start.json()["value"]
+    requests.put(value["uploadUrl"], headers=auth, data=image, timeout=60).raise_for_status()
+    return value["image"]
+
+
+def publish(text: str, image: bytes | None = None) -> requests.Response:
+    account = st.session_state.linkedin
+    media = {"content": {"media": {"id": upload_image(image)}}} if image else {}
     return requests.post(
         "https://api.linkedin.com/rest/posts",
         headers={
@@ -106,36 +136,49 @@ def publish(text: str) -> requests.Response:
             },
             "lifecycleState": "PUBLISHED",
             "isReshareDisabledByAuthor": False,
+            **media,
         },
         timeout=30,
     )
 
 
 # ---------- Groq ----------
-def generate_caption(topic: str, tone: str) -> str:
+def generate_caption(topic: str, tone: str, image: bytes | None = None) -> str:
     system = (
         "You write LinkedIn posts in proper English only. Return only the post, in plain text without markdown. "
         "Structure: a one-line hook, short paragraphs, 3 bullet points using •, "
         "a closing question, then 3-5 hashtags. Keep it under 1500 characters. "
         "Do not invent statistics or personal experiences."
     )
+    prompt = f"Topic: {topic}\nTone: {tone}"
+    if image:
+        url = "data:image/jpeg;base64," + base64.b64encode(image).decode()
+        content = [
+            {"type": "text", "text": "Write the post about this image. "
+             f"Tone: {tone}. Extra context (may be empty): {topic}"},
+            {"type": "image_url", "image_url": {"url": url}},
+        ]
+    else:
+        content = prompt
     reply = Groq(api_key=GROQ_API_KEY).chat.completions.create(
-        model=MODEL,
+        model=VISION_MODEL if image else MODEL,
         messages=[
             {"role": "system", "content": system},
-            {"role": "user", "content": f"Topic: {topic}\nTone: {tone}"},
+            {"role": "user", "content": content},
         ],
         temperature=0.7,
-        max_completion_tokens=2000,
+        max_completion_tokens=4000,
     )
-    return (reply.choices[0].message.content or "").strip()
+    text = reply.choices[0].message.content or ""
+    # Some models include their reasoning in <think> tags: never show or post it.
+    return re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S).strip()
 
 
 # ---------- JavaScript topic input ----------
 topic_box = st.components.v2.component(
     "topic_box",
     html="""
-    <label for="topic">Post topic</label>
+    <label for="topic">Topic (optional if you upload an image)</label>
     <textarea id="topic" rows="3" maxlength="300"
       placeholder="Example: Benefits of learning Python"></textarea>
     <div class="row">
@@ -160,7 +203,6 @@ topic_box = st.components.v2.component(
       const $ = (id) => parentElement.querySelector("#" + id);
       $("go").onclick = () => {
         const topic = $("topic").value.trim();
-        if (!topic) { $("topic").focus(); return; }
         setTriggerValue("request", {
           topic, tone: $("tone").value,
         });
@@ -196,11 +238,22 @@ else:
     st.link_button("Connect LinkedIn", auth_url(), type="primary")
     st.caption("Connect first. After signing in, continue in the tab that opens.")
 
+upload = st.file_uploader("Image (optional)", type=["jpg", "jpeg", "png"])
+image = None
+if upload:
+    try:
+        image = prepare_image(upload.getvalue())
+        st.image(image, caption="This image will be used and published with your post.")
+    except OSError:
+        st.error("This image could not be read. Try another file.")
+
 result = topic_box(key="topic_box", on_request_change=lambda: None)
-if result.request:
+if result.request and not (image or result.request["topic"]):
+    st.warning("Enter a topic or upload an image.")
+elif result.request:
     try:
         with st.spinner("Writing your caption..."):
-            caption = generate_caption(**result.request)
+            caption = generate_caption(**result.request, image=image)
         if caption:
             st.session_state.caption = caption
         else:
@@ -211,13 +264,14 @@ if result.request:
 if "caption" in st.session_state:
     text = st.text_area("Caption (you can edit it before publishing)", key="caption", height=350)
     st.caption(f"{len(text)} / {MAX_CHARS} characters")
-    already = st.session_state.get("published") == text
+    fingerprint = hashlib.sha256(text.encode() + (image or b"")).hexdigest()
+    already = st.session_state.get("published") == fingerprint
     blocked = not account or not text.strip() or len(text) > MAX_CHARS or already
     if st.button("Publish to LinkedIn", type="primary", disabled=blocked):
         try:
-            response = publish(text)
+            response = publish(text, image)
             if response.status_code == 201:
-                st.session_state.published = text
+                st.session_state.published = fingerprint
                 post_id = response.headers.get("x-restli-id", "")
                 st.success("Published!")
                 if post_id:
