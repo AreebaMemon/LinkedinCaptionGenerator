@@ -11,7 +11,7 @@ from groq import Groq
 
 st.set_page_config(page_title="LinkedIn Caption Studio", page_icon="✍️")
 
-LINKEDIN_VERSION = "202609"  # LinkedIn har version ko kam az kam 1 saal chalata hai
+LINKEDIN_VERSION = "202609"  # LinkedIn supports each version for at least 1 year
 MAX_CHARS = 3000
 
 try:
@@ -21,7 +21,7 @@ try:
     REDIRECT_URI = st.secrets["LINKEDIN_REDIRECT_URI"]
     MODEL = st.secrets.get("GROQ_MODEL", "openai/gpt-oss-120b")
 except (KeyError, FileNotFoundError):
-    st.error("Secrets missing hain. Streamlit ki Settings > Secrets mein keys add karein.")
+    st.error("Secrets are missing. Add your keys in Streamlit under Settings > Secrets.")
     st.stop()
 
 
@@ -81,9 +81,9 @@ def connect(code: str) -> None:
 
 
 def escape_commentary(text: str) -> str:
-    # Posts API mein special characters escape na hon to post kat sakti hai.
+    # Unescaped special characters can cut off a post in the Posts API.
     text = re.sub(r"([\\|{}@\[\]()<>*_~])", r"\\\1", text)
-    return re.sub(r"#(?!\w)", r"\\#", text)  # hashtags kaam karte rahein
+    return re.sub(r"#(?!\w)", r"\\#", text)  # keep hashtags working
 
 
 def publish(text: str) -> requests.Response:
@@ -112,9 +112,9 @@ def publish(text: str) -> requests.Response:
 
 
 # ---------- Groq ----------
-def generate_caption(topic: str, tone: str, language: str) -> str:
+def generate_caption(topic: str, tone: str) -> str:
     system = (
-        "You write LinkedIn posts. Return only the post, in plain text without markdown. "
+        "You write LinkedIn posts in proper English only. Return only the post, in plain text without markdown. "
         "Structure: a one-line hook, short paragraphs, 3 bullet points using •, "
         "a closing question, then 3-5 hashtags. Keep it under 1500 characters. "
         "Do not invent statistics or personal experiences."
@@ -123,7 +123,7 @@ def generate_caption(topic: str, tone: str, language: str) -> str:
         model=MODEL,
         messages=[
             {"role": "system", "content": system},
-            {"role": "user", "content": f"Topic: {topic}\nTone: {tone}\nLanguage: {language}"},
+            {"role": "user", "content": f"Topic: {topic}\nTone: {tone}"},
         ],
         temperature=0.7,
         max_completion_tokens=2000,
@@ -135,15 +135,12 @@ def generate_caption(topic: str, tone: str, language: str) -> str:
 topic_box = st.components.v2.component(
     "topic_box",
     html="""
-    <label for="topic">Post ka topic</label>
+    <label for="topic">Post topic</label>
     <textarea id="topic" rows="3" maxlength="300"
-      placeholder="Misal: Python seekhne ke fayde"></textarea>
+      placeholder="Example: Benefits of learning Python"></textarea>
     <div class="row">
       <select id="tone" aria-label="Tone">
         <option>Professional</option><option>Friendly</option><option>Storytelling</option>
-      </select>
-      <select id="language" aria-label="Language">
-        <option>English</option><option>Roman Urdu</option><option>Urdu</option>
       </select>
       <button id="go">Generate caption</button>
     </div>
@@ -165,7 +162,7 @@ topic_box = st.components.v2.component(
         const topic = $("topic").value.trim();
         if (!topic) { $("topic").focus(); return; }
         setTriggerValue("request", {
-          topic, tone: $("tone").value, language: $("language").value,
+          topic, tone: $("tone").value,
         });
       };
     }
@@ -178,12 +175,12 @@ if "code" in params or "error" in params:
     code, state = params.get("code"), params.get("state", "")
     st.query_params.clear()
     if not code or not valid_state(state):
-        st.session_state.notice = "LinkedIn connect nahi hua. Dobara Connect dabayein."
+        st.session_state.notice = "LinkedIn was not connected. Click Connect again."
     else:
         try:
             connect(code)
         except (requests.RequestException, KeyError):
-            st.session_state.notice = "LinkedIn login fail hua. Secrets aur redirect URL check karein."
+            st.session_state.notice = "LinkedIn login failed. Check your secrets and redirect URL."
 
 st.title("LinkedIn Caption Studio")
 if "notice" in st.session_state:
@@ -197,22 +194,22 @@ if account:
         st.rerun()
 else:
     st.link_button("Connect LinkedIn", auth_url(), type="primary")
-    st.caption("Pehle connect karein. LinkedIn ke baad jo tab khule, usi mein kaam karein.")
+    st.caption("Connect first. After signing in, continue in the tab that opens.")
 
 result = topic_box(key="topic_box", on_request_change=lambda: None)
 if result.request:
     try:
-        with st.spinner("Caption ban raha hai..."):
+        with st.spinner("Writing your caption..."):
             caption = generate_caption(**result.request)
         if caption:
             st.session_state.caption = caption
         else:
-            st.warning("Khali jawab aaya. Dobara try karein.")
+            st.warning("The response was empty. Please try again.")
     except Exception as exc:
         st.error(f"Groq error: {exc}")
 
 if "caption" in st.session_state:
-    text = st.text_area("Caption (publish se pehle edit kar sakte hain)", key="caption", height=350)
+    text = st.text_area("Caption (you can edit it before publishing)", key="caption", height=350)
     st.caption(f"{len(text)} / {MAX_CHARS} characters")
     already = st.session_state.get("published") == text
     blocked = not account or not text.strip() or len(text) > MAX_CHARS or already
@@ -224,10 +221,10 @@ if "caption" in st.session_state:
                 post_id = response.headers.get("x-restli-id", "")
                 st.success("Published!")
                 if post_id:
-                    st.link_button("Post dekhein", f"https://www.linkedin.com/feed/update/{post_id}/")
+                    st.link_button("View post", f"https://www.linkedin.com/feed/update/{post_id}/")
             else:
-                st.error(f"Publish fail ({response.status_code}): {response.text[:300]}")
+                st.error(f"Publishing failed ({response.status_code}): {response.text[:300]}")
         except requests.RequestException:
-            st.error("Network error. Dobara publish se pehle apni LinkedIn profile check karein.")
+            st.error("Network error. Check your LinkedIn profile before publishing again.")
     elif already:
-        st.info("Yeh caption publish ho chuka hai.")
+        st.info("This caption has already been published.")
